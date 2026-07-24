@@ -9,6 +9,7 @@ import {
   CopyPlusIcon,
   EyeIcon,
   EyeOffIcon,
+  HistoryIcon,
   ImagePlusIcon,
   KeyRoundIcon,
   LanguagesIcon,
@@ -65,7 +66,17 @@ import { Skeleton } from "@/components/ui/skeleton"
 import { Switch } from "@/components/ui/switch"
 import { Textarea } from "@/components/ui/textarea"
 import { ToggleGroup, ToggleGroupItem } from "@/components/ui/toggle-group"
+import { GenerationHistory } from "@/components/generation-history"
+import { addRecord } from "@/lib/history-db"
 import { type GeneratedImage } from "@/lib/image-request"
+import { type ActiveSource, type StudioResponse, type StoredConnectionPreferences, type UploadPreview } from "@/lib/types"
+import {
+  DEFAULT_CUSTOM_SIZE,
+  DEFAULT_SIZE,
+  MAX_FILE_BYTES,
+  SUPPORTED_IMAGE_TYPES,
+  normalizeCustomSize,
+} from "@/lib/constants"
 import {
   DEFAULT_LOCALE,
   LOCALE_COOKIE_KEY,
@@ -82,11 +93,9 @@ import {
   type Locale,
   type StudioMessages,
 } from "@/lib/i18n"
-import { cn } from "@/lib/utils"
+import { cn, downloadImage } from "@/lib/utils"
 
 const MAX_UPLOADS = 4
-const MAX_FILE_SIZE = 10 * 1024 * 1024
-const ACCEPTED_TYPES = new Set(["image/jpeg", "image/jpg", "image/png", "image/webp"])
 const DEFAULT_ENDPOINT = "https://api.openai.com/v1"
 const GITHUB_REPOSITORY_URL = "https://github.com/imgx-studio/gpt-image-2-webui"
 const CONNECTION_PREFERENCES_KEY = "imgx.connectionPreferences"
@@ -96,10 +105,6 @@ const LEGACY_ENDPOINT_KEY = "imgx.endpoint"
 const optionGroupClassName = "studio-option-group"
 const optionItemClassName = "studio-option-item h-8 text-xs hover:bg-muted"
 const CUSTOM_SIZE_OPTION_VALUE = "custom"
-const DEFAULT_SIZE = "1024x1024"
-const DEFAULT_CUSTOM_SIZE = "1280x720"
-const MIN_CUSTOM_DIMENSION = 64
-const MAX_CUSTOM_DIMENSION = 8192
 const PRESET_SIZE_VALUES = [
   "auto",
   "1024x1024",
@@ -698,39 +703,6 @@ function getGenerationErrorMessage(error: unknown, fallback: string) {
   return error instanceof Error ? error.message : fallback
 }
 
-type StudioResponse = {
-  endpoint: string
-  generation: number
-  images: GeneratedImage[]
-  model: string
-  outputFormat: string
-  prompt: string
-  quality: string
-  requestedCount: number
-  size: string
-  sourceLabel?: string
-}
-
-type UploadPreview = {
-  file: File
-  id: string
-  url: string
-}
-
-type ActiveSource = {
-  label: string
-  promptSnapshot: string
-  round: number
-  upload: UploadPreview
-}
-
-type StoredConnectionPreferences = {
-  version: 1
-  remember: boolean
-  apiKey: string
-  endpoint: string
-}
-
 function formatBytes(bytes: number) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`
 }
@@ -751,29 +723,6 @@ function getNextSizeMode(value: string | null): SizeSelectValue {
   }
 
   return DEFAULT_SIZE
-}
-
-function normalizeCustomSize(value: string) {
-  const normalized = value.trim().toLowerCase().replace(/\s+/g, "").replace(/×/g, "x")
-  const match = /^([1-9]\d{1,4})x([1-9]\d{1,4})$/.exec(normalized)
-
-  if (!match) {
-    return ""
-  }
-
-  const width = Number(match[1])
-  const height = Number(match[2])
-
-  if (
-    width < MIN_CUSTOM_DIMENSION ||
-    width > MAX_CUSTOM_DIMENSION ||
-    height < MIN_CUSTOM_DIMENSION ||
-    height > MAX_CUSTOM_DIMENSION
-  ) {
-    return ""
-  }
-
-  return `${width}x${height}`
 }
 
 function getWorkflowCopy(locale: Locale) {
@@ -827,19 +776,12 @@ function buildRequestPrompt(prompt: string, activeSource: ActiveSource | null) {
   return sections.join("\n\n")
 }
 
-function getUploadType(outputFormat: string, blobType: string) {
-  if (ACCEPTED_TYPES.has(blobType)) {
+function getUploadType(blobType: string) {
+  if (SUPPORTED_IMAGE_TYPES.has(blobType)) {
     return blobType
   }
 
-  if (outputFormat === "jpeg") {
-    return "image/jpeg"
-  }
-
-  if (outputFormat === "webp") {
-    return "image/webp"
-  }
-
+  // blob.type 不可靠（如 application/octet-stream）时，默认 PNG
   return "image/png"
 }
 
@@ -859,12 +801,10 @@ async function createGeneratedUploadPreview({
   image,
   index,
   locale,
-  outputFormat,
 }: {
   image: GeneratedImage
   index: number
   locale: Locale
-  outputFormat: string
 }): Promise<UploadPreview> {
   const response = await fetch(image.src)
 
@@ -873,9 +813,9 @@ async function createGeneratedUploadPreview({
   }
 
   const blob = await response.blob()
-  const type = getUploadType(outputFormat, blob.type)
+  const type = getUploadType(blob.type)
 
-  if (blob.size > MAX_FILE_SIZE) {
+  if (blob.size > MAX_FILE_BYTES) {
     throw new Error(t(locale, "exceedsMaxFileSize", { name: `imgx-${index + 1}` }))
   }
 
@@ -1098,6 +1038,7 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
   const [result, setResult] = useState<StudioResponse | null>(null)
   const [selectedImageIndex, setSelectedImageIndex] = useState(0)
   const [activeSource, setActiveSource] = useState<ActiveSource | null>(null)
+  const [historyOpen, setHistoryOpen] = useState(false)
   const locale = localeOverride ?? browserLocale
   const text = studioMessages[locale]
   const workflow = getWorkflowCopy(locale)
@@ -1206,12 +1147,12 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
     const accepted: UploadPreview[] = []
 
     for (const file of Array.from(files)) {
-      if (!ACCEPTED_TYPES.has(file.type)) {
+      if (!SUPPORTED_IMAGE_TYPES.has(file.type)) {
         toast.error(t(locale, "unsupportedImageFormat", { name: file.name }))
         continue
       }
 
-      if (file.size > MAX_FILE_SIZE) {
+      if (file.size > MAX_FILE_BYTES) {
         toast.error(t(locale, "exceedsMaxFileSize", { name: file.name }))
         continue
       }
@@ -1329,7 +1270,6 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
         image,
         index,
         locale,
-        outputFormat: result?.outputFormat || outputFormat,
       })
       const nextSource: ActiveSource = {
         label: `${workflow.sourceReady} · ${String(index + 1).padStart(2, "0")}`,
@@ -1516,10 +1456,22 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
       }
 
       const visibleImages = images.slice(0, total)
+      const finalResult = createResult(visibleImages)
 
-      setResult(createResult(visibleImages))
+      setResult(finalResult)
       setSelectedImageIndex((current) => current < visibleImages.length ? current : 0)
       setProgress(100)
+
+      // 自动保存到生成历史（fire-and-forget）
+      addRecord(finalResult)
+        .then((saved) => {
+          if (!saved) {
+            toast.error(text.historySaveFailed)
+          }
+        })
+        .catch(() => {
+          // 静默忽略，不影响用户体验
+        })
 
       if (visibleImages.length < total && firstError) {
         toast.warning(
@@ -1581,6 +1533,15 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
               <span className="text-border">·</span>
               <span className="font-medium text-foreground">×{imageCount}</span>
             </div>
+            <Button
+              variant="outline"
+              size="icon-sm"
+              aria-label={text.historyOpenTrigger}
+              className="h-10 w-10 rounded-md bg-muted/40 shadow-sm"
+              onClick={() => setHistoryOpen(true)}
+            >
+              <HistoryIcon className="size-4" />
+            </Button>
             <Select
               items={LOCALE_OPTIONS}
               value={locale}
@@ -2160,17 +2121,23 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
                                 <ImagePlusIcon data-icon="inline-start" />
                                 {workflow.setAsSource}
                               </Button>
-                              <a
-                                className={cn(
-                                  buttonVariants({ size: "sm", variant: "outline" }),
-                                  "h-9 rounded-md bg-muted/40 px-3 text-xs font-semibold"
-                                )}
-                                download={`imgx-${index + 1}.${result.outputFormat}`}
-                                href={image.src}
+                              <Button
+                                type="button"
+                                size="sm"
+                                variant="outline"
+                                className="h-9 rounded-md bg-muted/40 px-3 text-xs font-semibold"
+                                onClick={() => {
+                                  downloadImage(
+                                    image.src,
+                                    `imgx-${index + 1}.${result.outputFormat}`
+                                  ).catch(() =>
+                                    toast.error(text.downloadFailed ?? "Download failed")
+                                  )
+                                }}
                               >
                                 <ArrowDownToLineIcon data-icon="inline-start" />
                                 {text.save}
-                              </a>
+                              </Button>
                             </div>
                           </div>
                         </article>
@@ -2252,6 +2219,17 @@ export function ImageStudio({ initialLocale = DEFAULT_LOCALE }: { initialLocale?
           )}
         </main>
       </div>
+
+      <GenerationHistory
+        locale={locale}
+        open={historyOpen}
+        text={text}
+        onOpenChange={setHistoryOpen}
+        onRestorePrompt={(prompt) => {
+          updatePrompt(prompt)
+          setHistoryOpen(false)
+        }}
+      />
     </div>
   )
 }

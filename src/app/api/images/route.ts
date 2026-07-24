@@ -1,53 +1,25 @@
 import OpenAI from "openai"
 import { NextResponse } from "next/server"
 
+import {
+  DEFAULT_SIZE,
+  EDIT_SIZE_VALUES,
+  GENERATE_SIZE_VALUES,
+  MAX_FILE_BYTES,
+  normalizeCustomSize,
+  SUPPORTED_IMAGE_TYPES,
+} from "@/lib/constants"
+import { generateImages } from "@/lib/generate-image"
 import { resolveLocale, t } from "@/lib/i18n"
 import {
-  extractGeneratedImages,
   getImageApiError,
-  getPayloadField,
   normalizeImageEndpoint,
   normalizeOpenAIBaseURL,
 } from "@/lib/image-request"
+import { persistImages } from "@/lib/server-history"
 
 export const runtime = "nodejs"
 export const maxDuration = 120
-
-const MAX_IMAGE_BYTES = 10 * 1024 * 1024
-const MIN_CUSTOM_DIMENSION = 64
-const MAX_CUSTOM_DIMENSION = 8192
-const GENERATE_SIZE_VALUES = new Set([
-  "auto",
-  "256x256",
-  "512x512",
-  "1024x1024",
-  "1536x1024",
-  "1024x1536",
-  "1792x1024",
-  "1024x1792",
-  "2048x2048",
-  "2048x1152",
-  "3840x2160",
-  "2160x3840",
-])
-const EDIT_SIZE_VALUES = new Set([
-  "auto",
-  "256x256",
-  "512x512",
-  "1024x1024",
-  "1536x1024",
-  "1024x1536",
-  "2048x2048",
-  "2048x1152",
-  "3840x2160",
-  "2160x3840",
-])
-const SUPPORTED_IMAGE_TYPES = new Set([
-  "image/jpeg",
-  "image/jpg",
-  "image/png",
-  "image/webp",
-])
 
 function getText(formData: FormData, key: string, fallback = "") {
   const value = formData.get(key)
@@ -72,38 +44,15 @@ function getGenerateQuality(formData: FormData) {
     : "auto"
 }
 
-function normalizeCustomSize(value: string) {
-  const normalized = value.trim().toLowerCase().replace(/\s+/g, "").replace(/×/g, "x")
-  const match = /^([1-9]\d{1,4})x([1-9]\d{1,4})$/.exec(normalized)
-
-  if (!match) {
-    return ""
-  }
-
-  const width = Number(match[1])
-  const height = Number(match[2])
-
-  if (
-    width < MIN_CUSTOM_DIMENSION ||
-    width > MAX_CUSTOM_DIMENSION ||
-    height < MIN_CUSTOM_DIMENSION ||
-    height > MAX_CUSTOM_DIMENSION
-  ) {
-    return ""
-  }
-
-  return `${width}x${height}`
-}
-
 function getSize(formData: FormData, supportedSizes: Set<string>) {
-  const value = getText(formData, "size", "1024x1024")
-  const normalizedCustomSize = normalizeCustomSize(value)
+  const value = getText(formData, "size", DEFAULT_SIZE)
+  const custom = normalizeCustomSize(value)
 
   if (supportedSizes.has(value)) {
     return value
   }
 
-  return normalizedCustomSize || "1024x1024"
+  return custom || DEFAULT_SIZE
 }
 
 function getEditQuality(formData: FormData) {
@@ -158,7 +107,7 @@ export async function POST(request: Request) {
         )
       }
 
-      if (image.size > MAX_IMAGE_BYTES) {
+      if (image.size > MAX_FILE_BYTES) {
         return NextResponse.json(
           { error: t(locale, "proxyImageTooLarge", { name: image.name }) },
           { status: 400 }
@@ -173,51 +122,24 @@ export async function POST(request: Request) {
     const imageCount = Number(getText(incomingFormData, "imageCount", "1"))
     const background = getBackground(incomingFormData)
     const n = Math.min(Math.max(imageCount, 1), 4)
-    const client = new OpenAI({
+    const quality = images.length ? getEditQuality(incomingFormData) : getGenerateQuality(incomingFormData)
+    const size = images.length ? getEditSize(incomingFormData) : getGenerateSize(incomingFormData)
+
+    const result = await generateImages({
       apiKey,
+      background,
       baseURL,
-      maxRetries: 0,
+      endpoint,
+      imageFiles: images,
+      model,
+      n,
+      outputFormat,
+      prompt,
+      quality,
+      size,
     })
-    let payload: unknown
-    let requestQuality = "auto"
-    let requestSize = "1024x1024"
 
-    if (images.length) {
-      const quality = getEditQuality(incomingFormData)
-      const size = getEditSize(incomingFormData)
-
-      requestQuality = quality
-      requestSize = size
-      payload = await client.images.edit({
-        background,
-        image: images.length === 1 ? images[0] : images,
-        model,
-        n,
-        output_format: outputFormat,
-        prompt,
-        quality,
-        size: size as OpenAI.Images.ImageEditParams["size"],
-      })
-    } else {
-      const quality = getGenerateQuality(incomingFormData)
-      const size = getGenerateSize(incomingFormData)
-
-      requestQuality = quality
-      requestSize = size
-      payload = await client.images.generate({
-        background,
-        model,
-        n,
-        output_format: outputFormat,
-        prompt,
-        quality,
-        size: size as OpenAI.Images.ImageGenerateParams["size"],
-      })
-    }
-
-    const generatedImages = extractGeneratedImages(payload, outputFormat)
-
-    if (!generatedImages.length) {
+    if (!result.images.length) {
       return NextResponse.json(
         {
           endpoint,
@@ -227,16 +149,25 @@ export async function POST(request: Request) {
       )
     }
 
+    // 落盘到 generated 目录：上游常只返回会过期的临时 URL，不落盘则浏览器历史迟早裂图。
+    // 落盘失败不阻断本次生成，退回原始 src。
+    let persistedImages = result.images
+    try {
+      persistedImages = await persistImages(result.images, outputFormat)
+    } catch {
+      // 保留原始 src
+    }
+
     return NextResponse.json({
-      background: getPayloadField(payload, "background"),
-      created: getPayloadField(payload, "created"),
+      background: result.background,
+      created: result.created,
       endpoint,
-      images: generatedImages,
+      images: persistedImages,
       model,
       outputFormat,
-      quality: getPayloadField(payload, "quality") || requestQuality,
-      size: getPayloadField(payload, "size") || requestSize,
-      usage: getPayloadField(payload, "usage"),
+      quality: result.quality,
+      size: result.size,
+      usage: result.usage,
     })
   } catch (error) {
     if (error instanceof OpenAI.APIError) {
